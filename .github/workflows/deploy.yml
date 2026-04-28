@@ -1,0 +1,70 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Required for GitHub OIDC token exchange — no stored AWS credentials
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://thekleinbottle.com
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Authenticates via OIDC — GitHub exchanges a short-lived JWT for AWS credentials.
+      # No AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY stored anywhere.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: cdk/package-lock.json
+
+      - name: Install CDK dependencies
+        run: npm ci
+        working-directory: cdk
+
+      # On pull requests: only synthesize the CloudFormation template.
+      # Catches TypeScript errors and invalid CDK constructs before merge.
+      - name: CDK synth (PR check)
+        if: github.event_name == 'pull_request'
+        run: npx cdk synth
+        working-directory: cdk
+
+      # On merge to main: deploy infrastructure changes, then push site content.
+      - name: CDK deploy
+        if: github.ref == 'refs/heads/main'
+        run: npx cdk deploy --require-approval never --outputs-file outputs.json
+        working-directory: cdk
+
+      - name: Sync site to S3
+        if: github.ref == 'refs/heads/main'
+        run: |
+          BUCKET=$(jq -r '.KleinbottleStack.BucketName' cdk/outputs.json)
+          # Long cache for static assets; index.html must always be fresh
+          aws s3 sync site/ s3://$BUCKET/ --delete --cache-control "max-age=86400"
+          aws s3 cp site/index.html s3://$BUCKET/index.html \
+            --cache-control "no-cache, no-store, must-revalidate"
+
+      - name: Invalidate CloudFront cache
+        if: github.ref == 'refs/heads/main'
+        run: |
+          DIST_ID=$(jq -r '.KleinbottleStack.DistributionId' cdk/outputs.json)
+          aws cloudfront create-invalidation --distribution-id $DIST_ID --paths "/*"
